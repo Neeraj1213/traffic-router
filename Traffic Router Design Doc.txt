@@ -1,0 +1,172 @@
+Design Doc: Go Traffic Router + Kafka Event Pipeline (Containerized)
+0) Summary
+We will build a local, containerized distributed system consisting of:
+•	router (Go): HTTP reverse proxy + load balancer + health checks + rate limiting + Kafka event emitter
+•	service-a (Go): backend service
+•	service-b (Go): backend service
+•	analytics (Go): Kafka consumer that aggregates metrics + exposes an HTTP metrics API
+•	kafka (+ dependency): message broker
+Primary learning goals: - Networking fundamentals: TCP/HTTP, timeouts, retries, connection handling - Service reliability: health checks, failover, backpressure (via Kafka), rate limiting - Containers/networking: Docker Compose network + service discovery - Kafka: producer/consumer, partitions, keys, consumer groups, delivery semantics
+Non-goals: - No persistence/database (analytics is in-memory) - No full production security (TLS, auth) in v1 - No Kubernetes in v1 (Compose first; K8s can be a v2 milestone)
+ 
+1) Requirements
+1.1 Functional Requirements
+Router 1. Accept client HTTP requests on :8080. 2. Route each request to either service-a or service-b using round-robin among healthy backends. 3. Forward request method/path/query/headers/body to selected backend. 4. Return backend response to client. 5. Perform background health checks (GET /health) on each backend. 6. Mark backends unhealthy after consecutive failures and avoid routing to them. 7. Implement one retry to a different backend on failure (timeout/connection/5xx policy configurable). 8. Apply per-client-IP rate limiting and return 429 when exceeded. 9. Emit a Kafka event for every handled request (success/failure/rate-limited) to topic traffic.events.
+Services (A & B) 1. Provide GET /health returning 200 when healthy. 2. Provide at least one API endpoint: GET /api/echo?msg=... 3. Allow failure injection via env vars: - FAIL_RATE (0..1 probability) - SLEEP_MS artificial latency
+Analytics 1. Consume events from traffic.events as part of consumer group analytics-v1. 2. Aggregate metrics in memory: - totals, errors, rate-limited count - per-backend counts/errors - latency histogram and p50/p95 approximations - request rate over last 60 seconds 3. Expose HTTP API on :7070: - /metrics/summary - /metrics/latency - /metrics/rate
+Deployment 1. Provide Dockerfiles for each Go service. 2. Provide docker-compose.yml to run all components on one network. 3. One command to start: docker compose up --build.
+ 
+2) Architecture
+2.1 System Diagram (Logical)
+Client → Router → Service A / Service B
+Router → Kafka (traffic.events) → Analytics → Metrics Client
+2.2 Networking & Ports
+Inside Compose network: - router: router:8080 - service-a: service-a:9001 - service-b: service-b:9002 - analytics: analytics:7070 - kafka: kafka:9092
+Host-exposed: - localhost:8080 → router - localhost:7070 → analytics
+ 
+3) Detailed Component Design
+3.1 Router (Go)
+3.1.1 Responsibilities
+•	Reverse proxy forwarding
+•	Backend selection (load balancing)
+•	Health checks and backend state management
+•	Timeouts and retry policy
+•	Rate limiting per client IP
+•	Event emission to Kafka
+3.1.2 Backend Registry Data Model
+Backend fields: - name - baseURL - healthy - consecutiveFailures - consecutiveSuccesses - lastCheckTime - lastLatencyMs
+Stored in-memory and protected by a read/write mutex.
+3.1.3 Load Balancing Policy
+•	Round-robin across healthy backends only
+•	If no healthy backends exist, return HTTP 502
+3.1.4 Health Checks
+•	Background goroutine per backend
+•	Interval: every 2 seconds
+•	Timeout: 250 ms
+•	Mark unhealthy after 3 consecutive failures
+•	Mark healthy after 2 consecutive successes
+3.1.5 Timeouts & Retries
+•	Outbound request timeout: 500 ms
+•	One retry allowed on network-level failures
+•	Retry must target a different backend
+3.1.6 Rate Limiting
+•	Token bucket per client IP
+•	Default: 20 req/s with burst 40
+•	On limit exceeded:
+o	Return 429
+o	Emit Kafka event with error=rate_limited
+3.1.7 Kafka Event Emission
+•	Topic: traffic.events
+•	Producer runs asynchronously
+•	Router pushes events into a bounded internal queue
+•	Background worker publishes to Kafka
+•	If queue is full, events are dropped and logged
+3.1.8 Concurrency Model
+•	Each request handled in its own goroutine
+•	Health checks in background goroutines
+•	Shared state protected via mutexes
+ 
+3.2 Services A and B (Go)
+Endpoints
+•	GET /health → returns 200 OK
+•	GET /api/echo?msg= → returns JSON with service name, message, timestamp, request ID
+Failure Injection
+•	FAIL_RATE: probability of returning HTTP 500
+•	SLEEP_MS: artificial delay before responding
+ 
+3.3 Analytics (Go)
+Responsibilities
+•	Consume Kafka events
+•	Aggregate metrics in memory
+•	Serve metrics via HTTP
+Kafka Consumption
+•	Topic: traffic.events
+•	Consumer group: analytics-v1
+Aggregations
+•	Total requests
+•	Total successes / failures
+•	Rate-limited count
+•	Per-backend request and error counts
+•	Latency histogram buckets
+•	Rolling 60-second request rate (ring buffer)
+Metrics API
+•	/metrics/summary
+•	/metrics/latency
+•	/metrics/rate
+ 
+4) Kafka Event Schema
+{
+  "event": "request_handled",
+  "request_id": "uuid",
+  "ts": "RFC3339Nano",
+  "client_ip": "string",
+  "method": "GET",
+  "path": "/api/echo",
+  "query": "msg=hi",
+  "backend": "service-a|service-b|none",
+  "attempt": 1,
+  "backend_latency_ms": 12,
+  "router_total_ms": 14,
+  "status": 200,
+  "bytes_in": 0,
+  "bytes_out": 88,
+  "error": ""
+}
+ 
+5) Repository Structure
+traffic-router/
+  docker-compose.yml
+  README.md
+
+  router/
+    cmd/router/main.go
+    internal/
+      lb/
+      health/
+      ratelimit/
+      proxy/
+      events/
+    Dockerfile
+    go.mod
+
+  services/
+    service-a/
+    service-b/
+
+  analytics/
+    cmd/analytics/main.go
+    internal/
+      consumer/
+      metrics/
+      api/
+    Dockerfile
+    go.mod
+ 
+6) Configuration (Environment Variables)
+Router: - ROUTER_PORT - BACKENDS - HEALTH_INTERVAL_MS - HEALTH_TIMEOUT_MS - OUTBOUND_TIMEOUT_MS - RATE_LIMIT_RPS - RATE_LIMIT_BURST - KAFKA_BOOTSTRAP - KAFKA_TOPIC - EVENT_QUEUE_SIZE
+Services: - PORT - FAIL_RATE - SLEEP_MS - SERVICE_NAME
+Analytics: - PORT - KAFKA_BOOTSTRAP - KAFKA_TOPIC - KAFKA_GROUP
+ 
+7) Testing & Validation
+•	Verify round-robin behavior
+•	Verify health-based failover
+•	Verify timeout + retry
+•	Verify rate limiting
+•	Verify Kafka-driven metrics
+•	Verify router continues serving when Kafka is unavailable
+ 
+8) Milestones
+1.	Implement services A/B
+2.	Router basic forwarding + round-robin
+3.	Health checks
+4.	Timeouts and retry
+5.	Kafka producer integration
+6.	Analytics consumer + metrics
+7.	Docker Compose integration
+ 
+9) Success Criteria
+•	All services start via Docker Compose
+•	Requests successfully routed and balanced
+•	Metrics accurately reflect traffic
+•	System remains responsive under partial failure
+®
